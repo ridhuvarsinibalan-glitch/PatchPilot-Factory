@@ -1,0 +1,42 @@
+# Environment & Secrets
+.env
+.env.local
+*.env
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+env/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Runtime SQLite Databases & Data
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/*.sqlite
+*.db
+*.sqlite
+
+# Generated Project Workspaces (runtime output)
+workspaces/*
+!workspaces/.gitkeep
+generated_projects/*
+!generated_projects/.gitkeep
+
+# Frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
