@@ -171,6 +171,7 @@ def test_orchestrator_enforces_retry_limit_and_halts_failed(db_session, workspac
         dependencies_file="requirements.txt",
         entry_point="main.py",
         files=[
+            {"relative_path": "requirements.txt", "content": "pytest>=8.0.0\n"},
             {"relative_path": "main.py", "content": "def get_value():\n    return 0\n"},
             {
                 "relative_path": "test_main.py",
@@ -259,3 +260,65 @@ def test_orchestrator_handles_agent_failure_and_cancellation_and_isolation(
     tasks_cancel = TaskRepository(db_session).list_by_project(pid_cancel)
     assert {t.project_id for t in tasks_fail} == {pid_fail}
     assert {t.project_id for t in tasks_cancel} == {pid_cancel}
+
+
+@pytest.mark.parametrize(
+    ("requested_retries", "expected_effective", "expected_test_runs"),
+    [
+        (0, 0, 1),
+        (1, 1, 2),
+        (3, 3, 4),
+        (4, 3, 4),
+        (5, 3, 4),
+    ],
+)
+def test_orchestrator_retry_boundaries_and_clamping(
+    db_session,
+    workspace_service,
+    requested_retries: int,
+    expected_effective: int,
+    expected_test_runs: int,
+):
+    """Verify retry limits 0, 1, 3, 4, 5 are consistently bounded at max 3 in orchestrator and DB."""
+    pid = _create_project(db_session, workspace_service, f"Retry Bound {requested_retries}")
+    buggy_bundle = CodeGenerationBundle(
+        dependencies_file="requirements.txt",
+        entry_point="main.py",
+        files=[
+            {"relative_path": "requirements.txt", "content": "pytest>=8.0.0\n"},
+            {"relative_path": "main.py", "content": "def val():\n    return 0\n"},
+            {"relative_path": "test_main.py", "content": "from main import val\n\ndef test_v():\n    assert val() == 99\n"},
+        ],
+    )
+    still_wrong_patch = {
+        "root_cause_analysis": "Wrong return value",
+        "patches": [
+            {
+                "relative_path": "main.py",
+                "diagnosis": "Returned 0",
+                "proposed_fix": "Return 1",
+                "updated_content": "def val():\n    return 1\n",
+            }
+        ],
+        "status": "PATCH_APPLIED",
+    }
+    mock_llm = MockLLMProvider(
+        responses={"CodeGenerationBundle": buggy_bundle, "DebugPatchBundle": still_wrong_patch}
+    )
+    orchestrator = WorkflowOrchestrator(
+        db=db_session,
+        llm_provider=mock_llm,
+        workspace_service=workspace_service,
+    )
+    summary = orchestrator.execute_workflow(pid, max_retries=requested_retries)
+    assert summary.final_state == WorkflowState.FAILED
+    assert summary.debug_retries_used == expected_effective
+    assert summary.total_tests_run == expected_test_runs
+
+    wf = WorkflowRepository(db_session).get(summary.workflow_id, project_id=pid)
+    assert wf.max_retries == expected_effective
+    assert wf.retry_count == expected_effective
+
+    tool_logs = EventRepository(db_session).list_tool_logs_by_project(pid)
+    tool_names = {t.tool_name for t in tool_logs}
+    assert {"write_file", "list_files", "run_test_command"}.issubset(tool_names)

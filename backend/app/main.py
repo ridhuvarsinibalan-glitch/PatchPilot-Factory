@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.approvals import router as approvals_router
 from app.api.artifacts import router as artifacts_router
 from app.api.deps import get_execution_manager
 from app.api.events import router as events_router
@@ -27,6 +28,7 @@ def create_app(initialize_runtime: bool = True) -> FastAPI:
         if initialize_runtime:
             settings.ensure_directories()
             init_db()
+            get_execution_manager().reconcile_stale_workflows()
         yield
         await get_execution_manager().shutdown(timeout=5.0)
 
@@ -50,6 +52,7 @@ def create_app(initialize_runtime: bool = True) -> FastAPI:
     application.include_router(health_router)
     application.include_router(projects_router)
     application.include_router(workflows_router)
+    application.include_router(approvals_router)
     application.include_router(tasks_router)
     application.include_router(artifacts_router)
     application.include_router(events_router)

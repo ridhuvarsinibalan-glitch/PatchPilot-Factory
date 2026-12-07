@@ -134,14 +134,21 @@ def create_workflow_from_request(
             payload={"target_stack": payload.target_stack},
         )
 
-    workflow = wf_repo.create(project_id=project_id, max_retries=payload.max_retries)
+    workflow = wf_repo.create(
+        project_id=project_id,
+        max_retries=payload.max_retries,
+        require_approval=payload.require_approval,
+    )
     evt_repo.create_event(
         project_id=project_id,
         workflow_id=workflow.id,
         event_type="workflow_created",
         source="api",
         message=f"Workflow initialized in state '{workflow.current_state}'.",
-        payload={"max_retries": workflow.max_retries},
+        payload={
+            "max_retries": workflow.max_retries,
+            "require_approval": workflow.require_approval,
+        },
     )
     return WorkflowResponse.model_validate(workflow)
 
@@ -162,7 +169,12 @@ def create_workflow(
     ProjectRepository(db).get(project_id)
     workspace_service.initialize_workspace(project_id)
     max_retries = payload.max_retries if payload is not None else 3
-    workflow = WorkflowRepository(db).create(project_id=project_id, max_retries=max_retries)
+    require_approval = payload.require_approval if payload is not None else False
+    workflow = WorkflowRepository(db).create(
+        project_id=project_id,
+        max_retries=max_retries,
+        require_approval=require_approval,
+    )
     EventRepository(db, event_bus=event_bus).create_event(
         project_id=project_id,
         workflow_id=workflow.id,

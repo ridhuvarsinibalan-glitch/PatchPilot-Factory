@@ -23,6 +23,13 @@ def _parse_cors_origins(raw: str) -> List[str]:
     return [origin.strip() for origin in raw.split(",") if origin.strip()]
 
 
+MAX_DEBUG_RETRY_LIMIT = 3
+
+
+def _clamp_debug_retries(raw_value: int) -> int:
+    return max(0, min(int(raw_value), MAX_DEBUG_RETRY_LIMIT))
+
+
 class Settings(BaseModel):
     """Centralized strongly-typed settings for PatchPilot Factory."""
 
@@ -69,10 +76,19 @@ class Settings(BaseModel):
     gemini_fallback_model: str = Field(
         default_factory=lambda: os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.0-flash")
     )
+    gemini_timeout_seconds: float = Field(
+        default_factory=lambda: float(os.getenv("GEMINI_TIMEOUT_SECONDS", "60.0"))
+    )
+    gemini_max_output_tokens: int = Field(
+        default_factory=lambda: int(os.getenv("GEMINI_MAX_OUTPUT_TOKENS", "8192"))
+    )
+    gemini_max_retries: int = Field(
+        default_factory=lambda: int(os.getenv("GEMINI_MAX_RETRIES", "3"))
+    )
 
     # Orchestration & execution limits
     max_debug_retries: int = Field(
-        default_factory=lambda: int(os.getenv("MAX_DEBUG_RETRIES", "3"))
+        default_factory=lambda: _clamp_debug_retries(int(os.getenv("MAX_DEBUG_RETRIES", "3")))
     )
     command_timeout_seconds: int = Field(
         default_factory=lambda: int(os.getenv("COMMAND_TIMEOUT_SECONDS", "30"))

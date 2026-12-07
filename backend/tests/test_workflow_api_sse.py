@@ -92,6 +92,17 @@ def test_workflow_api_create_retrieve_cancel_and_validation(temp_env, workspace_
         bad_res = client.post("/api/workflows", json={"prompt": "short"})
         assert bad_res.status_code == 422
 
+        # Out-of-bounds max_retries (4, 5) must return 422; 0, 1, 3 are valid
+        for invalid_retry in (4, 5):
+            bad_retry_res = client.post(
+                "/api/workflows",
+                json={
+                    "prompt": "Build a valid task manager with FastAPI and SQLite.",
+                    "max_retries": invalid_retry,
+                },
+            )
+            assert bad_retry_res.status_code == 422
+
         # Missing workflow must return 404
         assert client.get("/api/workflows/nonexistent-id").status_code == 404
         assert client.post("/api/workflows/nonexistent-id/start").status_code == 404
@@ -508,3 +519,167 @@ def test_format_sse_frame_sanitizes_sensitive_keys():
     assert "secret-val" not in frame
     assert "[REDACTED_KEY]" in frame
     assert "[REDACTED]" in frame
+
+
+def test_startup_reconcile_stale_workflows_recovery_lifecycle(temp_env, workspace_service):
+    """Verify startup reconciliation marks stale active workflows FAILED while preserving COMPLETED/CREATED."""
+    from app.database.repository import TaskRepository
+    from app.schemas.enums import AgentRole, TaskStatus
+
+    SessionLocal = temp_env["SessionLocal"]
+    mgr = WorkflowExecutionManager(
+        session_factory=SessionLocal,
+        llm_provider_factory=MockLLMProvider,
+        workspace_service=workspace_service,
+    )
+
+    db = SessionLocal()
+    try:
+        proj_repo = ProjectRepository(db)
+        wf_repo = WorkflowRepository(db)
+        task_repo = TaskRepository(db)
+
+        # 1. Stale active workflow left in CODE_GENERATION with RUNNING task & execution
+        p_stale = "proj-stale-1"
+        ws_stale = workspace_service.initialize_workspace(p_stale)
+        proj_repo.create(p_stale, "Stale App", "Build a stale interrupted workflow app.", "fastapi_sqlite", str(ws_stale))
+        wf_stale = wf_repo.create(p_stale)
+        wf_repo.update_state(wf_stale.id, WorkflowState.CODE_GENERATION, project_id=p_stale)
+        proj_repo.update(p_stale, status=WorkflowState.CODE_GENERATION.value)
+        stale_task = task_repo.create_task(p_stale, wf_stale.id, "Generate code", AgentRole.CODING.value, "CODE_GENERATION")
+        task_repo.update_task_status(p_stale, stale_task.id, TaskStatus.RUNNING)
+        stale_exec = task_repo.create_execution(p_stale, wf_stale.id, "Software Coding Agent", "CODE_GENERATION", task_id=stale_task.id)
+
+        # 2. Completed workflow (must NOT be touched)
+        p_done = "proj-done-2"
+        ws_done = workspace_service.initialize_workspace(p_done)
+        proj_repo.create(p_done, "Done App", "Build a completed workflow app.", "fastapi_sqlite", str(ws_done))
+        wf_done = wf_repo.create(p_done)
+        wf_repo.update_state(wf_done.id, WorkflowState.COMPLETED, project_id=p_done)
+        proj_repo.update(p_done, status=WorkflowState.COMPLETED.value)
+
+        # 3. CREATED workflow (must NOT be touched)
+        p_new = "proj-new-3"
+        ws_new = workspace_service.initialize_workspace(p_new)
+        proj_repo.create(p_new, "New App", "Build a created awaiting start app.", "fastapi_sqlite", str(ws_new))
+        wf_new = wf_repo.create(p_new)
+
+        stale_id, done_id, new_id = wf_stale.id, wf_done.id, wf_new.id
+        stale_task_id, stale_exec_id = stale_task.id, stale_exec.id
+    finally:
+        db.close()
+
+    reconciled = mgr.reconcile_stale_workflows()
+    assert reconciled == [stale_id]
+
+    # Second reconciliation pass is idempotent (no duplicate recovery)
+    assert mgr.reconcile_stale_workflows() == []
+
+    db = SessionLocal()
+    try:
+        wf_stale_after = WorkflowRepository(db).get(stale_id)
+        assert wf_stale_after.current_state == WorkflowState.FAILED.value
+        assert "restart" in (wf_stale_after.error_message or "").lower()
+        assert ProjectRepository(db).get(p_stale).status == WorkflowState.FAILED.value
+        assert TaskRepository(db).get_task(p_stale, stale_task_id).status == TaskStatus.FAILED.value
+        execs = TaskRepository(db).list_executions_by_project(p_stale, workflow_id=stale_id)
+        assert execs[0].id == stale_exec_id and execs[0].status == TaskStatus.FAILED.value
+
+        evts = EventRepository(db).list_events_by_workflow(stale_id)
+        assert any(e.event_type == "workflow_failed" and e.source == "startup_recovery" for e in evts)
+
+        # COMPLETED and CREATED workflows remain intact
+        assert WorkflowRepository(db).get(done_id).current_state == WorkflowState.COMPLETED.value
+        assert ProjectRepository(db).get(p_done).status == WorkflowState.COMPLETED.value
+        assert WorkflowRepository(db).get(new_id).current_state == WorkflowState.CREATED.value
+    finally:
+        db.close()
+
+
+@pytest.mark.anyio
+async def test_milestone_7_full_api_artifacts_backups_and_workspace_retrieval(
+    temp_env, workspace_service
+):
+    """Verify full API flow consumed by the integrated frontend: create, start, SSE, debug backups, files, docs."""
+    buggy_code = CodeGenerationBundle(
+        dependencies_file="requirements.txt",
+        entry_point="main.py",
+        files=[
+            {"relative_path": "requirements.txt", "content": "pytest>=8.0.0\n"},
+            {
+                "relative_path": "main.py",
+                "content": "def add_task(title: str) -> dict:\n    return {'title': title, 'completed': True}\n",
+            },
+            {
+                "relative_path": "test_main.py",
+                "content": "from main import add_task\n\ndef test_pending():\n    assert add_task('Study')['completed'] is False\n",
+            },
+        ],
+    )
+    app, exec_manager, _ = _build_isolated_api(
+        temp_env,
+        workspace_service,
+        llm_factory=lambda: MockLLMProvider(responses={"CodeGenerationBundle": buggy_code}),
+        heartbeat_seconds=0.05,
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        create_res = await ac.post(
+            "/api/workflows",
+            json={
+                "name": "Milestone 7 E2E App",
+                "prompt": "Build a task app with FastAPI and SQLite and automated tests.",
+                "target_stack": "fastapi_sqlite",
+                "max_retries": 3,
+            },
+        )
+        assert create_res.status_code == 201
+        wf_data = create_res.json()
+        wf_id = wf_data["id"]
+        proj_id = wf_data["project_id"]
+
+        start_res = await ac.post(f"/api/workflows/{wf_id}/start")
+        assert start_res.status_code == 202
+
+        async with ac.stream("GET", f"/api/workflows/{wf_id}/events/stream") as stream_resp:
+            stream_raw = ""
+            async for chunk in stream_resp.aiter_text():
+                stream_raw += chunk
+
+        frames = [f for f in _parse_sse_frames(stream_raw) if "event" in f]
+        assert frames[-1]["event"] == "workflow.completed"
+
+        # Frontend dashboard & workflow detail queries
+        detail = (await ac.get(f"/api/workflows/{wf_id}")).json()
+        assert detail["current_state"] == "COMPLETED"
+        assert detail["retry_count"] == 1
+        assert len(detail["test_reports"]) == 2
+        assert detail["test_reports"][0]["success"] is False
+        assert detail["test_reports"][1]["success"] is True
+
+        # Frontend files explorer (public + internal debug/backups)
+        public_files = (await ac.get(f"/api/projects/{proj_id}/files?include_internal=false")).json()["files"]
+        assert "main.py" in public_files
+        assert "README.md" in public_files
+
+        internal_files = (await ac.get(f"/api/projects/{proj_id}/files?include_internal=true")).json()["files"]
+        debug_jsons = [p for p in internal_files if p.startswith(".patchpilot/debug_report_cycle_")]
+        backups = [p for p in internal_files if p.startswith(".patchpilot/backups/")]
+        assert len(debug_jsons) == 1
+        assert len(backups) == 1
+
+        # Frontend debugging & documentation artifact queries
+        dbg_art = (await ac.get(f"/api/projects/{proj_id}/artifacts/DEBUGGING")).json()
+        assert dbg_art["content"]["status"] == "PATCH_APPLIED"
+
+        doc_art = (await ac.get(f"/api/projects/{proj_id}/artifacts/DOCUMENTATION")).json()
+        assert doc_art["content"]["title"]
+
+        readme_res = await ac.get(f"/api/projects/{proj_id}/files/content", params={"path": "README.md"})
+        assert readme_res.status_code == 200
+        assert "PASSED" in readme_res.json()["content"]
+
+        # Tool logs recorded for workflow
+        tool_logs = (await ac.get(f"/api/projects/{proj_id}/tool-logs")).json()
+        assert len(tool_logs) > 0

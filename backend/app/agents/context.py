@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import List, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.core.config import MAX_DEBUG_RETRY_LIMIT
 from app.schemas.enums import WorkflowState
 from app.schemas.handoffs import (
     ArchitectureSpecification,
@@ -28,7 +29,7 @@ class ProjectContext(BaseModel):
     workspace_path: Path
     current_state: WorkflowState = WorkflowState.CREATED
     retry_count: int = Field(default=0, ge=0)
-    max_retries: int = Field(default=3, ge=0)
+    max_retries: int = Field(default=MAX_DEBUG_RETRY_LIMIT, ge=0, le=MAX_DEBUG_RETRY_LIMIT)
     is_retest: bool = False
 
     # Validated upstream SDLC artifacts

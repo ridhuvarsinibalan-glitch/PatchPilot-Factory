@@ -2,7 +2,8 @@
 
 import ast
 import json
-from typing import Any, Dict, List, Tuple, Type
+from pathlib import Path, PurePosixPath
+from typing import Any, Dict, List, Set, Tuple, Type
 from pydantic import BaseModel, Field
 
 from app.agents.base import (
@@ -95,38 +96,58 @@ class CodingAgent(BaseAgent[GeneratedProjectArtifacts]):
         )
         bundle = CodeGenerationBundle.model_validate(llm_res.parsed_data)
 
-        written_items: List[GeneratedFileItem] = []
-        syntax_errors: List[str] = []
-
-        for file_item in bundle.files:
-            outcome = self.execution_service.write_file(
-                context.project_id,
-                self.role,
-                file_item.relative_path,
-                file_item.content,
-                overwrite=True,
-                backup_if_exists=False,
-            )
-            if outcome.relative_path.endswith(".py"):
-                try:
-                    ast.parse(file_item.content, filename=outcome.relative_path)
-                except SyntaxError as syn_err:
-                    syntax_errors.append(
-                        f"{outcome.relative_path}:{syn_err.lineno}: {syn_err.msg}"
-                    )
-
-            written_items.append(
-                GeneratedFileItem(
-                    relative_path=outcome.relative_path,
-                    size_bytes=outcome.size_bytes,
-                    line_count=outcome.line_count,
-                )
-            )
-
+        prepared_files, syntax_errors = self._prepare_and_validate_bundle(bundle)
         if syntax_errors:
             raise AgentOutputValidationError(
                 f"Generated Python files contain syntax errors: {'; '.join(syntax_errors)}"
             )
+
+        required_manifest_paths = {
+            self._normalize_relative_path(item.relative_path)
+            for item in context.architecture.file_manifest
+        }
+        generated_paths = {norm_path for norm_path, _ in prepared_files}
+        missing_manifest_files = sorted(required_manifest_paths - generated_paths)
+        if missing_manifest_files:
+            raise AgentOutputValidationError(
+                "Generated output is missing required architecture manifest files: "
+                + ", ".join(missing_manifest_files)
+            )
+
+        written_items: List[GeneratedFileItem] = []
+        created_in_batch: List[str] = []
+        backups_to_restore: List[Tuple[str, str]] = []
+        existing_before: Set[str] = set(
+            self.execution_service.list_files(context.project_id, self.role)
+        )
+
+        try:
+            for norm_path, content in prepared_files:
+                outcome = self.execution_service.write_file(
+                    context.project_id,
+                    self.role,
+                    norm_path,
+                    content,
+                    overwrite=True,
+                    backup_if_exists=True,
+                )
+                if norm_path not in existing_before:
+                    created_in_batch.append(outcome.relative_path)
+                elif outcome.backup_path:
+                    backups_to_restore.append((outcome.relative_path, outcome.backup_path))
+
+                written_items.append(
+                    GeneratedFileItem(
+                        relative_path=outcome.relative_path,
+                        size_bytes=outcome.size_bytes,
+                        line_count=outcome.line_count,
+                    )
+                )
+        except Exception:
+            self._rollback_partial_writes(
+                context.project_id, created_in_batch, backups_to_restore
+            )
+            raise
 
         artifacts = GeneratedProjectArtifacts(
             manifest=written_items,
@@ -141,3 +162,83 @@ class CodingAgent(BaseAgent[GeneratedProjectArtifacts]):
             "total_files": len(written_items),
         }
         return artifacts, llm_res.token_usage, metadata
+
+    @staticmethod
+    def _normalize_relative_path(raw_path: str) -> str:
+        normalized = raw_path.strip().replace("\\", "/")
+        while normalized.startswith("./"):
+            normalized = normalized[2:]
+        return normalized
+
+    def _prepare_and_validate_bundle(
+        self, bundle: CodeGenerationBundle
+    ) -> Tuple[List[Tuple[str, str]], List[str]]:
+        prepared: List[Tuple[str, str]] = []
+        seen_paths: Set[str] = set()
+        syntax_errors: List[str] = []
+
+        for file_item in bundle.files:
+            raw = file_item.relative_path.strip()
+            norm_path = self._normalize_relative_path(raw)
+            pure = PurePosixPath(norm_path)
+            if (
+                not norm_path
+                or "\0" in raw
+                or Path(raw).is_absolute()
+                or Path(raw).drive
+                or norm_path.startswith("/")
+                or ".." in pure.parts
+                or (pure.parts and pure.parts[0] == ".patchpilot")
+            ):
+                raise AgentOutputValidationError(
+                    f"Unsafe or invalid generated file path: '{file_item.relative_path}'."
+                )
+            if norm_path in seen_paths:
+                raise AgentOutputValidationError(
+                    f"Duplicate generated file path in bundle: '{norm_path}'."
+                )
+            seen_paths.add(norm_path)
+
+            if norm_path.endswith(".py"):
+                try:
+                    ast.parse(file_item.content, filename=norm_path)
+                except SyntaxError as syn_err:
+                    syntax_errors.append(
+                        f"{norm_path}:{syn_err.lineno}: {syn_err.msg}"
+                    )
+
+            prepared.append((norm_path, file_item.content))
+
+        return prepared, syntax_errors
+
+    def _rollback_partial_writes(
+        self,
+        project_id: str,
+        created_in_batch: List[str],
+        backups_to_restore: List[Tuple[str, str]],
+    ) -> None:
+        workspace_service = getattr(self.execution_service, "workspace_service", None)
+        if workspace_service is None:
+            return
+        try:
+            ws_root = workspace_service.get_project_workspace(project_id)
+        except Exception:
+            return
+
+        for rel_path in created_in_batch:
+            try:
+                target = workspace_service.resolve_safe_path(project_id, rel_path)
+                if target.exists() and target.is_file():
+                    target.unlink()
+            except Exception:
+                self.logger.warning("Failed to remove partial file '%s' during rollback.", rel_path)
+
+        for rel_path, backup_rel in backups_to_restore:
+            try:
+                target = workspace_service.resolve_safe_path(project_id, rel_path)
+                backup_file = (ws_root / backup_rel).resolve()
+                backup_file.relative_to(ws_root)
+                if backup_file.exists():
+                    target.write_text(backup_file.read_text(encoding="utf-8"), encoding="utf-8")
+            except Exception:
+                self.logger.warning("Failed to restore backup for '%s' during rollback.", rel_path)

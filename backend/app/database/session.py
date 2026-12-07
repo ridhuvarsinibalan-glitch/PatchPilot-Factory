@@ -2,7 +2,7 @@
 
 from pathlib import Path
 from typing import Generator
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
 from app.core.config import settings
 
@@ -48,9 +48,38 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
+def _apply_safe_sqlite_migrations(bind_engine: Engine) -> None:
+    """Apply backward-compatible additive SQLite column migrations for existing DB files."""
+    if not str(bind_engine.url).startswith("sqlite"):
+        return
+
+    expected_columns = {
+        "workflows": {
+            "require_approval": "BOOLEAN NOT NULL DEFAULT 0",
+        },
+        "approvals": {
+            "requested_by": "VARCHAR(64) NOT NULL DEFAULT 'ORCHESTRATOR'",
+            "reason": "TEXT",
+            "expires_at": "DATETIME",
+        },
+    }
+    with bind_engine.begin() as conn:
+        for table_name, cols in expected_columns.items():
+            existing = {
+                row[1]
+                for row in conn.execute(text(f"PRAGMA table_info({table_name})")).fetchall()
+            }
+            for col_name, col_def in cols.items():
+                if col_name not in existing:
+                    conn.execute(
+                        text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}")
+                    )
+
+
 def init_db(target_engine: Engine | None = None) -> None:
-    """Create all registered database tables if they do not exist."""
+    """Create all registered database tables if they do not exist and apply additive migrations."""
     import app.database.models  # noqa: F401 - register ORM models before metadata creation
 
     bind_engine = target_engine or engine
     Base.metadata.create_all(bind=bind_engine)
+    _apply_safe_sqlite_migrations(bind_engine)

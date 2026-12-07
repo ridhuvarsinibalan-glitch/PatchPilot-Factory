@@ -13,12 +13,14 @@ from app.schemas.event import (
     TestReportResponse,
     ToolLogResponse,
 )
+from app.services.event_bus import sanitize_value
 
 router = APIRouter(prefix="/api/projects/{project_id}", tags=["Events & Logs"])
 
 
 def _serialize_event(record) -> EventResponse:
     parsed_payload = json.loads(record.payload_json) if record.payload_json else None
+    safe_payload = sanitize_value(parsed_payload) if parsed_payload is not None else None
     return EventResponse(
         id=record.id,
         event_uuid=record.event_uuid,
@@ -27,8 +29,8 @@ def _serialize_event(record) -> EventResponse:
         event_type=record.event_type,
         level=record.level,
         source=record.source,
-        message=record.message,
-        payload=parsed_payload,
+        message=sanitize_value(record.message),
+        payload=safe_payload,
         created_at=record.created_at,
     )
 

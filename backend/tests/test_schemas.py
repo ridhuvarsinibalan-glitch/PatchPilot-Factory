@@ -12,6 +12,7 @@ from app.schemas.handoffs import (
     TestExecutionReport,
 )
 from app.schemas.project import ProjectCreate
+from app.schemas.workflow import WorkflowCreate, WorkflowCreateRequest
 
 
 def test_project_create_validation():
@@ -103,3 +104,29 @@ def test_handoff_contracts_validate_structured_payloads():
         testing_summary="3 passed",
     )
     assert docs.title == "Student Task Manager"
+
+
+@pytest.mark.parametrize("valid_retries", [0, 1, 3])
+def test_workflow_retry_schema_accepts_valid_bounds(valid_retries: int):
+    """Verify WorkflowCreate and WorkflowCreateRequest accept 0, 1, and 3."""
+    wf_create = WorkflowCreate(max_retries=valid_retries)
+    assert wf_create.max_retries == valid_retries
+
+    wf_req = WorkflowCreateRequest(
+        prompt="Build a valid FastAPI service with automated tests.",
+        max_retries=valid_retries,
+    )
+    assert wf_req.max_retries == valid_retries
+
+
+@pytest.mark.parametrize("invalid_retries", [-1, 4, 5])
+def test_workflow_retry_schema_rejects_out_of_bounds(invalid_retries: int):
+    """Verify WorkflowCreate and WorkflowCreateRequest reject retries outside 0..3."""
+    with pytest.raises(ValidationError):
+        WorkflowCreate(max_retries=invalid_retries)
+
+    with pytest.raises(ValidationError):
+        WorkflowCreateRequest(
+            prompt="Build a valid FastAPI service with automated tests.",
+            max_retries=invalid_retries,
+        )

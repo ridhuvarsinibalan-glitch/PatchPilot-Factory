@@ -220,18 +220,29 @@ def test_app_startup_lifespan_initializes_isolated_sqlite_db(tmp_path, monkeypat
     """Verify create_app(initialize_runtime=True) initializes directories and SQLite tables."""
     from fastapi.testclient import TestClient
     from sqlalchemy import inspect
+    from sqlalchemy.orm import sessionmaker
     import app.core.config as config_mod
     import app.database.session as session_mod
     import app.main as main_mod
+    from app.services.execution_manager import WorkflowExecutionManager
+    from app.services.workspace_service import WorkspaceService
 
     db_file = tmp_path / "startup_test.db"
     ws_dir = tmp_path / "startup_workspaces"
     data_dir = tmp_path / "startup_data"
     isolated_engine = session_mod.create_db_engine(f"sqlite:///{db_file.as_posix()}")
+    isolated_session_factory = sessionmaker(
+        autocommit=False, autoflush=False, bind=isolated_engine, future=True
+    )
+    isolated_mgr = WorkflowExecutionManager(
+        session_factory=isolated_session_factory,
+        workspace_service=WorkspaceService(workspaces_root=ws_dir),
+    )
 
     monkeypatch.setattr(config_mod.settings, "workspaces_dir", ws_dir)
     monkeypatch.setattr(config_mod.settings, "data_dir", data_dir)
     monkeypatch.setattr(main_mod, "init_db", lambda: session_mod.init_db(isolated_engine))
+    monkeypatch.setattr(main_mod, "get_execution_manager", lambda: isolated_mgr)
 
     app = main_mod.create_app(initialize_runtime=True)
     with TestClient(app):
@@ -241,3 +252,39 @@ def test_app_startup_lifespan_initializes_isolated_sqlite_db(tmp_path, monkeypat
         assert "projects" in inspect(isolated_engine).get_table_names()
 
     isolated_engine.dispose()
+
+
+def test_project_events_endpoint_sanitizes_secrets_without_mutating_db(client):
+    """Verify GET /api/projects/{id}/events masks API key patterns while preserving stored records."""
+    res = client.post(
+        "/api/projects",
+        json={
+            "name": "Sanitization Test",
+            "prompt": "Build an app that tests project event sanitization.",
+        },
+    )
+    pid = res.json()["id"]
+
+    secret_val = "AIzaSyProjectEventSecretValue123456789"
+    post_evt = client.post(
+        f"/api/projects/{pid}/events",
+        json={
+            "event_type": "agent_failed",
+            "level": "ERROR",
+            "source": "gemini_provider",
+            "message": f"Call failed using key={secret_val}",
+            "payload": {"api_key": "raw-secret-token", "detail": f"url?key={secret_val}"},
+        },
+    )
+    assert post_evt.status_code == 201
+    post_body = post_evt.json()
+    assert secret_val not in post_body["message"]
+    assert post_body["payload"]["api_key"] == "[REDACTED]"
+
+    list_evt = client.get(f"/api/projects/{pid}/events")
+    assert list_evt.status_code == 200
+    raw_text = list_evt.text
+    assert secret_val not in raw_text
+    assert "raw-secret-token" not in raw_text
+    assert "[REDACTED_KEY]" in raw_text
+    assert "[REDACTED]" in raw_text

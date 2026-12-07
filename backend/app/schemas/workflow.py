@@ -3,6 +3,7 @@
 from datetime import datetime
 from typing import List, Optional
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from app.core.config import MAX_DEBUG_RETRY_LIMIT
 from app.schemas.enums import WorkflowState
 from app.schemas.event import TestReportResponse
 from app.schemas.task import AgentExecutionResponse
@@ -11,7 +12,8 @@ from app.schemas.task import AgentExecutionResponse
 class WorkflowCreate(BaseModel):
     """Payload for creating a workflow record linked to an existing project."""
 
-    max_retries: int = Field(default=3, ge=0, le=5)
+    max_retries: int = Field(default=MAX_DEBUG_RETRY_LIMIT, ge=0, le=MAX_DEBUG_RETRY_LIMIT)
+    require_approval: bool = Field(default=False)
 
 
 class WorkflowCreateRequest(BaseModel):
@@ -25,7 +27,8 @@ class WorkflowCreateRequest(BaseModel):
     name: Optional[str] = Field(default=None, max_length=120)
     prompt: Optional[str] = Field(default=None, max_length=4000)
     target_stack: str = Field(default="fastapi_sqlite", min_length=2, max_length=64)
-    max_retries: int = Field(default=3, ge=0, le=5)
+    max_retries: int = Field(default=MAX_DEBUG_RETRY_LIMIT, ge=0, le=MAX_DEBUG_RETRY_LIMIT)
+    require_approval: bool = Field(default=False)
 
     @model_validator(mode="after")
     def validate_project_or_prompt(self) -> "WorkflowCreateRequest":
@@ -63,6 +66,7 @@ class WorkflowResponse(BaseModel):
     status: str
     retry_count: int
     max_retries: int
+    require_approval: bool = False
     error_message: Optional[str] = None
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
@@ -75,7 +79,7 @@ class WorkflowStateUpdate(BaseModel):
 
     current_state: WorkflowState
     status: Optional[str] = None
-    retry_count: Optional[int] = Field(default=None, ge=0, le=10)
+    retry_count: Optional[int] = Field(default=None, ge=0, le=MAX_DEBUG_RETRY_LIMIT)
     error_message: Optional[str] = None
 
 

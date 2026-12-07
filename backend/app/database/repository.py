@@ -1,6 +1,8 @@
 """Data access repository layer with strict per-project isolation."""
 
+from datetime import datetime, timedelta, timezone
 import hashlib
+import hmac
 import json
 from typing import Dict, List, Optional, Tuple
 from sqlalchemy import func
@@ -136,14 +138,21 @@ class WorkflowRepository:
         if not exists:
             raise ResourceNotFoundError("Project", project_id)
 
-    def create(self, project_id: str, max_retries: int = 3) -> Workflow:
+    def create(
+        self,
+        project_id: str,
+        max_retries: int = 3,
+        require_approval: bool = False,
+    ) -> Workflow:
         self._ensure_project(project_id)
+        bounded_retries = max(0, min(int(max_retries), 3))
         workflow = Workflow(
             project_id=project_id,
             current_state=WorkflowState.CREATED.value,
             status=WorkflowState.CREATED.value,
             retry_count=0,
-            max_retries=max_retries,
+            max_retries=bounded_retries,
+            require_approval=require_approval,
         )
         self.db.add(workflow)
         self.db.commit()
@@ -602,6 +611,16 @@ class EventRepository:
             query = query.filter(TestReport.workflow_id == workflow_id)
         return query.order_by(TestReport.run_number.asc()).all()
 
+    @staticmethod
+    def _ensure_utc(dt: datetime) -> datetime:
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
+    @staticmethod
+    def compute_payload_hash(serialized_payload: str) -> str:
+        return hashlib.sha256(serialized_payload.encode("utf-8")).hexdigest()
+
     def create_approval(
         self,
         project_id: str,
@@ -609,38 +628,105 @@ class EventRepository:
         stage: str,
         action_type: str,
         payload: dict,
+        requested_by: str = "ORCHESTRATOR",
+        reason: Optional[str] = None,
+        ttl_seconds: int = 900,
     ) -> ApprovalRecord:
         WorkflowRepository(self.db).get(workflow_id, project_id=project_id)
         serialized = json.dumps(payload, sort_keys=True)
-        payload_hash = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+        payload_hash = self.compute_payload_hash(serialized)
+        expires_at = utcnow() + timedelta(seconds=max(1, int(ttl_seconds)))
         record = ApprovalRecord(
             project_id=project_id,
             workflow_id=workflow_id,
             stage=stage,
             action_type=action_type,
+            requested_by=requested_by,
+            reason=reason,
             payload_json=serialized,
             payload_hash=payload_hash,
             status=ApprovalStatus.PENDING.value,
+            expires_at=expires_at,
         )
         self.db.add(record)
         self.db.commit()
         self.db.refresh(record)
         return record
 
+    def get_approval(self, approval_id: str) -> ApprovalRecord:
+        record = self.db.query(ApprovalRecord).filter(ApprovalRecord.id == approval_id).first()
+        if not record:
+            raise ResourceNotFoundError("ApprovalRecord", approval_id)
+        return record
+
+    def list_approvals_by_workflow(self, workflow_id: str) -> List[ApprovalRecord]:
+        WorkflowRepository(self.db).get(workflow_id)
+        return (
+            self.db.query(ApprovalRecord)
+            .filter(ApprovalRecord.workflow_id == workflow_id)
+            .order_by(ApprovalRecord.created_at.asc())
+            .all()
+        )
+
     def resolve_approval(
         self,
         approval_id: str,
         approved: bool,
         decision_note: Optional[str] = None,
+        expected_workflow_id: Optional[str] = None,
+        expected_payload_hash: Optional[str] = None,
     ) -> ApprovalRecord:
-        record = self.db.query(ApprovalRecord).filter(ApprovalRecord.id == approval_id).first()
-        if not record:
-            raise ResourceNotFoundError("ApprovalRecord", approval_id)
+        record = self.get_approval(approval_id)
+
+        if expected_workflow_id is not None and record.workflow_id != expected_workflow_id:
+            raise ConflictError(
+                f"Approval '{approval_id}' does not belong to workflow '{expected_workflow_id}'."
+            )
+
         if record.status != ApprovalStatus.PENDING.value:
-            raise ConflictError(f"Approval '{approval_id}' is already resolved with status '{record.status}'.")
+            raise ConflictError(
+                f"Approval '{approval_id}' is already resolved with status '{record.status}'."
+            )
+
+        # Verify payload integrity checksum before resolving
+        try:
+            canonical_payload = json.dumps(json.loads(record.payload_json), sort_keys=True)
+        except json.JSONDecodeError as exc:
+            raise ConflictError(f"Approval '{approval_id}' payload JSON is corrupted.") from exc
+
+        recomputed_hash = self.compute_payload_hash(canonical_payload)
+        if not hmac.compare_digest(recomputed_hash, record.payload_hash):
+            raise ConflictError(
+                f"Approval '{approval_id}' failed SHA-256 payload integrity verification."
+            )
+        if expected_payload_hash is not None and not hmac.compare_digest(
+            expected_payload_hash, record.payload_hash
+        ):
+            raise ConflictError(
+                f"Approval '{approval_id}' payload checksum mismatch against requested operation."
+            )
+
+        # Enforce expiration boundary
+        now = utcnow()
+        if record.expires_at is not None and now > self._ensure_utc(record.expires_at):
+            record.status = ApprovalStatus.EXPIRED.value
+            record.resolved_at = now
+            self.db.commit()
+            self.db.refresh(record)
+            self.create_event(
+                project_id=record.project_id,
+                workflow_id=record.workflow_id,
+                event_type="approval_expired",
+                level="WARNING",
+                source="approval_gate",
+                message=f"Approval '{approval_id}' for stage '{record.stage}' expired before decision.",
+                payload={"approval_id": approval_id, "stage": record.stage},
+            )
+            raise ConflictError(f"Approval '{approval_id}' has expired.")
+
         record.status = ApprovalStatus.APPROVED.value if approved else ApprovalStatus.REJECTED.value
         record.decision_note = decision_note
-        record.resolved_at = utcnow()
+        record.resolved_at = now
         self.db.commit()
         self.db.refresh(record)
         return record

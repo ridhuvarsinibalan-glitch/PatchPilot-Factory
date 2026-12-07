@@ -104,13 +104,18 @@ class ApprovalCreate(BaseModel):
 
     stage: str = Field(..., min_length=1, max_length=40)
     action_type: str = Field(..., min_length=1, max_length=80)
+    requested_by: str = Field(default="ORCHESTRATOR", min_length=1, max_length=64)
+    reason: Optional[str] = Field(default=None, max_length=1000)
     payload: Dict[str, Any]
+    ttl_seconds: int = Field(default=900, ge=1, le=86400)
 
 
 class ApprovalDecisionRequest(BaseModel):
     """Payload for approving or rejecting an approval gate."""
 
     decision_note: Optional[str] = Field(default=None, max_length=1000)
+    expected_payload_hash: Optional[str] = Field(default=None, min_length=64, max_length=64)
+    workflow_id: Optional[str] = Field(default=None, min_length=1)
 
 
 class ApprovalResponse(BaseModel):
@@ -123,9 +128,12 @@ class ApprovalResponse(BaseModel):
     workflow_id: str
     stage: str
     action_type: str
+    requested_by: str = "ORCHESTRATOR"
+    reason: Optional[str] = None
     payload_json: str
     payload_hash: str
     status: ApprovalStatus | str
     decision_note: Optional[str] = None
+    expires_at: Optional[datetime] = None
     created_at: datetime
     resolved_at: Optional[datetime] = None

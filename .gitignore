@@ -19,6 +19,7 @@ htmlcov/
 # Runtime SQLite Databases & Data
 data/*.db
 data/*.db-journal
+data/*.db-shm
 data/*.db-wal
 data/*.sqlite
 *.db

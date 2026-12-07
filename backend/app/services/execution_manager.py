@@ -4,17 +4,18 @@ import asyncio
 from dataclasses import dataclass, field
 import logging
 import threading
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, List, Optional
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.exceptions import ConflictError, ResourceNotFoundError
+from app.database.models import AgentExecution, Project, Task, Workflow, utcnow
 from app.database.repository import EventRepository, ProjectRepository, WorkflowRepository
 from app.database.session import SessionLocal
 from app.llm.base import BaseLLMProvider
 from app.llm.gemini_provider import GeminiLLMProvider
 from app.orchestrator.engine import WorkflowOrchestrator, WorkflowSummary
 from app.orchestrator.state_machine import TERMINAL_STATES
-from app.schemas.enums import EventLevel, WorkflowState
+from app.schemas.enums import EventLevel, TaskStatus, WorkflowState
 from app.services.event_bus import WorkflowEventBus, default_event_bus
 from app.services.execution_service import ExecutionInterface
 from app.services.workspace_service import WorkspaceService
@@ -64,6 +65,103 @@ class WorkflowExecutionManager:
         with self._lock:
             return workflow_id in self._active_runs
 
+    def reconcile_stale_workflows(
+        self,
+        reason: str = "Workflow interrupted by unexpected server restart before completion.",
+    ) -> List[str]:
+        """
+        Reconcile workflows left in active non-terminal states after an unexpected restart.
+        Never modifies CREATED, COMPLETED, FAILED, CANCELLED, or currently running workflows.
+        """
+        non_stale_states = {
+            WorkflowState.CREATED.value,
+            WorkflowState.PAUSED_FOR_APPROVAL.value,
+            WorkflowState.COMPLETED.value,
+            WorkflowState.FAILED.value,
+            WorkflowState.CANCELLED.value,
+        }
+        reconciled_ids: List[str] = []
+
+        with self._lock:
+            active_ids = set(self._active_runs.keys())
+
+        db: Session = self.session_factory()
+        try:
+            stale_workflows = (
+                db.query(Workflow)
+                .filter(~Workflow.current_state.in_(non_stale_states))
+                .all()
+            )
+            now = utcnow()
+            event_repo = EventRepository(db, event_bus=self.event_bus)
+
+            for wf in stale_workflows:
+                if wf.id in active_ids:
+                    continue
+
+                previous_state = wf.current_state
+                wf.current_state = WorkflowState.FAILED.value
+                wf.status = WorkflowState.FAILED.value
+                wf.error_message = reason
+                wf.completed_at = now
+                wf.updated_at = now
+
+                project = db.query(Project).filter(Project.id == wf.project_id).first()
+                if project is not None and project.status not in non_stale_states:
+                    project.status = WorkflowState.FAILED.value
+                    project.error_message = reason
+                    project.updated_at = now
+
+                stale_tasks = (
+                    db.query(Task)
+                    .filter(
+                        Task.workflow_id == wf.id,
+                        Task.status.in_([TaskStatus.PENDING.value, TaskStatus.RUNNING.value]),
+                    )
+                    .all()
+                )
+                for task in stale_tasks:
+                    task.status = TaskStatus.FAILED.value
+                    task.error_message = reason
+                    task.completed_at = now
+                    task.updated_at = now
+
+                stale_execs = (
+                    db.query(AgentExecution)
+                    .filter(
+                        AgentExecution.workflow_id == wf.id,
+                        AgentExecution.status == TaskStatus.RUNNING.value,
+                    )
+                    .all()
+                )
+                for execution in stale_execs:
+                    execution.status = TaskStatus.FAILED.value
+                    execution.error_message = reason
+                    execution.completed_at = now
+
+                db.commit()
+
+                event_repo.create_event(
+                    project_id=wf.project_id,
+                    workflow_id=wf.id,
+                    event_type="workflow_failed",
+                    level=EventLevel.ERROR.value,
+                    source="startup_recovery",
+                    message=f"Startup recovery marked interrupted workflow from '{previous_state}' as FAILED: {reason}",
+                    payload={
+                        "previous_state": previous_state,
+                        "recovery": "startup_reconciliation",
+                    },
+                )
+                reconciled_ids.append(wf.id)
+        except Exception:
+            db.rollback()
+            logger.exception("Failed during startup reconciliation of stale workflows.")
+        finally:
+            db.close()
+
+        return reconciled_ids
+
     async def start_workflow(self, workflow_id: str) -> dict:
         """
         Validate state, guard against duplicate concurrent starts, and schedule
@@ -83,7 +181,7 @@ class WorkflowExecutionManager:
                     raise ConflictError(
                         f"Cannot start workflow '{workflow_id}' from terminal state '{current_state.value}'."
                     )
-                if current_state != WorkflowState.CREATED:
+                if current_state not in {WorkflowState.CREATED, WorkflowState.PAUSED_FOR_APPROVAL}:
                     raise ConflictError(
                         f"Workflow '{workflow_id}' cannot be started from active state '{current_state.value}'."
                     )
@@ -103,11 +201,40 @@ class WorkflowExecutionManager:
         return {
             "workflow_id": handle.workflow_id,
             "project_id": handle.project_id,
-            "status": WorkflowState.CREATED.value,
-            "current_state": WorkflowState.CREATED.value,
+            "status": current_state.value,
+            "current_state": current_state.value,
             "accepted": True,
-            "message": "Workflow execution scheduled.",
+            "message": (
+                "Workflow execution resumed."
+                if current_state == WorkflowState.PAUSED_FOR_APPROVAL
+                else "Workflow execution scheduled."
+            ),
         }
+
+    async def resume_workflow_after_approval(self, workflow_id: str) -> dict:
+        """Resume a workflow paused for human approval."""
+        return await self.start_workflow(workflow_id)
+
+    def abort_rejected_workflow(
+        self,
+        workflow_id: str,
+        reason: str = "Operation rejected by human approver.",
+    ) -> None:
+        """Cancel a workflow paused for approval when the pending operation is rejected."""
+        db: Session = self.session_factory()
+        try:
+            wf = WorkflowRepository(db).get(workflow_id)
+            if WorkflowState(wf.current_state) in TERMINAL_STATES:
+                return
+            orchestrator = WorkflowOrchestrator(
+                db=db,
+                llm_provider=self.llm_provider_factory(),
+                workspace_service=self.workspace_service,
+                event_bus=self.event_bus,
+            )
+            orchestrator.cancel_workflow(wf.project_id, wf.id, reason=reason)
+        finally:
+            db.close()
 
     async def cancel_workflow(
         self, workflow_id: str, reason: str = "Workflow cancelled by API request."
